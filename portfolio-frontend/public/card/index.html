@@ -19,6 +19,8 @@
     <meta property="og:description" content="Play a hand to unlock it. Your bots can only play what you have played yourself." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <!-- Filled in by tools/export-web.mjs: the hashed wasm's URL and its size, for the bar. -->
+    <meta name="canvaskit" content="/card/canvaskit.eb68c7a7f602d8cb.wasm" data-bytes="8076553" />
 
     <style id="expo-reset">
       /* react-native-web's recommended reset, kept verbatim. */
@@ -56,10 +58,10 @@
       }
 
       /*
-        THE DESKTOP FRAME. The app is a portrait phone layout and nothing in it
-        reads window dimensions (there is no `useWindowDimensions` in the source),
-        so constraining the root is purely a presentation choice and the app lays
-        out inside it exactly as it does on a device.
+        THE DESKTOP FRAME. The app is a portrait phone layout that takes #root as
+        its window (src/layout/windowSize.web.ts), so constraining the root is
+        purely a presentation choice and the app lays out inside it exactly as it
+        does on a device.
 
         Below this breakpoint — real phones — the game is full-bleed and none of
         this applies.
@@ -85,9 +87,10 @@
         }
       }
 
-      /* ---- boot state -------------------------------------------------------
-         The bundle is ~1.7MB, so there is a real moment before React mounts.
-         An empty black rectangle reads as broken; this reads as booting. */
+      /* ---- boot -------------------------------------------------------------
+         Up until the first canvas paints, over CanvasKit's 8 MB of wasm (3.2 MB
+         gzipped) on a first visit. Skia isn't loaded yet, so this is plain DOM:
+         the kit's level meter drawn in CSS, two pixels to the art pixel. */
       #boot {
         position: fixed;
         inset: 0;
@@ -97,11 +100,11 @@
         justify-content: center;
         gap: 18px;
         background: var(--bg-deep);
-        color: var(--muted);
+        color: #bdb3a3;
         font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-        font-size: 11px;
-        letter-spacing: 0.28em;
-        text-transform: uppercase;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.16em;
         z-index: 10;
         transition: opacity 260ms ease-out;
       }
@@ -109,72 +112,169 @@
         opacity: 0;
         pointer-events: none;
       }
-      #boot .bar {
-        width: 132px;
-        height: 10px;
-        border: 2px solid var(--border);
+      #boot a {
+        color: #2a1804;
+        background: #f5b041;
+        box-shadow: inset 0 2px #ffd88a, inset 0 -2px #d98f22, 0 4px #9a5e12;
+        padding: 10px 16px;
+        text-decoration: none;
+      }
+      #meter {
         position: relative;
-        overflow: hidden;
+        width: 206px;
+        height: 18px;
       }
-      #boot .bar i {
+      #meter::before,
+      #meter::after {
+        content: "";
         position: absolute;
-        inset: 2px auto 2px 2px;
-        width: 26px;
-        background: var(--accent);
-        animation: sweep 1100ms steps(9, end) infinite;
+        background: #100d12;
       }
-      @keyframes sweep {
-        from { transform: translateX(0); }
-        to   { transform: translateX(96px); }
+      #meter::before { inset: 0 2px; }
+      #meter::after { inset: 2px 0; }
+      #meter b {
+        position: absolute;
+        z-index: 1;
+        inset: 4px 2px 2px;
+        background: #121519;
       }
-      @media (prefers-reduced-motion: reduce) {
-        #boot .bar i { animation: none; }
+      #meter i {
+        position: absolute;
+        z-index: 2;
+        top: 6px;
+        width: 8px;
+        height: 8px;
+        background: #23272d;
       }
-      #boot noscript {
-        color: var(--accent);
-        letter-spacing: 0.12em;
+      #meter i.on {
+        background: #f5b041;
+        box-shadow: inset 0 2px #ffd88a, inset 0 -2px #d98f22;
+      }
+      #nogo,
+      #fail {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 18px;
+      }
+      #boot p {
+        margin: 0;
+      }
+      [hidden] {
+        display: none !important;
       }
     </style>
-  <link rel="icon" href="/card/favicon.ico" /></head>
+  <link rel="icon" href="/card/favicon.ico"/></head>
 
   <body>
     <div id="root"></div>
 
     <div id="boot">
-      <div class="bar"><i></i></div>
-      <div>Dealing in</div>
-      <noscript>This game needs JavaScript enabled.</noscript>
+      <div id="meter"><b></b></div>
+      <div id="nogo" hidden>
+        <p>CAN'T RUN IN THIS BROWSER</p>
+        <a href="https://apps.apple.com/app/id6821430714">APP STORE</a>
+      </div>
+      <div id="fail" hidden>
+        <p>COULDN'T LOAD</p>
+        <a href="" onclick="location.reload(); return false">RETRY</a>
+      </div>
+      <noscript>NEEDS JAVASCRIPT</noscript>
     </div>
 
     <script>
-      // Drop the boot screen the moment React puts anything inside #root, rather
-      // than on a timer that is either too early on a slow connection or a stall
-      // on a fast one.
+      // Downloads CanvasKit's wasm before the bundle asks for it, counting bytes for the meter,
+      // and hands index.web.ts a blob URL. Lifts once the first canvas has painted.
       (function () {
         var root = document.getElementById('root');
         var boot = document.getElementById('boot');
-        if (!root || !boot) return;
-        var finish = function () {
+        var meter = document.getElementById('meter');
+        var ticks = [];
+        for (var i = 0; i < 20; i++) {
+          var tick = document.createElement('i');
+          tick.style.left = 4 + 10 * i + 'px';
+          ticks.push(meter.appendChild(tick));
+        }
+        var lit = 0;
+        function fill(f) {
+          for (var n = Math.min(ticks.length, Math.floor(f * ticks.length)); lit < n; lit++) ticks[lit].className = 'on';
+        }
+        function say(id) {
+          meter.hidden = true;
+          document.getElementById(id).hidden = false;
+        }
+        window.__bootFailed = function () {
+          say('fail');
+        };
+
+        function canDraw() {
+          try {
+            var canvas = document.createElement('canvas');
+            var gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+            if (!gl) return false;
+            // Hand the context straight back: the page gets only 16.
+            var lose = gl.getExtension('WEBGL_lose_context');
+            if (lose) lose.loseContext();
+            return typeof WebAssembly === 'object';
+          } catch (e) {
+            return false;
+          }
+        }
+        if (!canDraw()) {
+          window.__canvaskit = null;
+          say('nogo');
+          return;
+        }
+
+        var meta = document.querySelector('meta[name="canvaskit"]');
+        var total = +meta.getAttribute('data-bytes');
+        if (meta.content) {
+          window.__canvaskit = fetch(meta.content)
+            .then(function (res) {
+              if (!res.ok || !res.body) throw new Error('canvaskit ' + res.status);
+              var reader = res.body.getReader();
+              var chunks = [];
+              var got = 0;
+              return reader.read().then(function pump(r) {
+                if (r.done) return new Blob(chunks, { type: 'application/wasm' });
+                chunks.push(r.value);
+                // The body arrives decompressed, so this counts against the file's own size.
+                got += r.value.length;
+                if (total) fill((0.85 * got) / total);
+                return reader.read().then(pump);
+              });
+            })
+            .then(function (wasm) {
+              fill(0.9);
+              // A first frame this late means the bundle broke without throwing.
+              setTimeout(function () {
+                if (boot.parentNode) window.__bootFailed();
+              }, 30000);
+              return URL.createObjectURL(wasm);
+            });
+          window.__canvaskit.catch(window.__bootFailed);
+        }
+        window.addEventListener('error', function () {
+          if (boot.parentNode && boot.className !== 'done') window.__bootFailed();
+        });
+
+        function lift() {
+          fill(1);
           boot.className = 'done';
           setTimeout(function () {
-            if (boot.parentNode) boot.parentNode.removeChild(boot);
+            boot.parentNode.removeChild(boot);
           }, 320);
-        };
-        if (root.childNodes.length) return finish();
+        }
         var obs = new MutationObserver(function () {
-          if (root.childNodes.length) {
-            obs.disconnect();
-            finish();
-          }
-        });
-        obs.observe(root, { childList: true });
-        // Backstop: never leave the curtain up on a bundle that failed to mount.
-        setTimeout(function () {
+          if (!root.querySelector('canvas')) return;
           obs.disconnect();
-          finish();
-        }, 20000);
+          requestAnimationFrame(function () {
+            requestAnimationFrame(lift);
+          });
+        });
+        obs.observe(root, { childList: true, subtree: true });
       })();
     </script>
-  <script src="/card/_expo/static/js/web/index-e5ca96f26b3f6c583638685d628c8330.js" defer></script>
+  <script src="/card/_expo/static/js/web/index-da78d859e67f0c241504f9522a769d7c.js" defer></script>
 </body>
 </html>
